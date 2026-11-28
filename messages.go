@@ -1,6 +1,9 @@
 package mega
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"fmt"
+)
 
 type PreloginMsg struct {
 	Cmd  string `json:"a"`
@@ -103,8 +106,47 @@ type FilesResp struct {
 	Sn string `json:"sn"`
 }
 
+// FileAttr is a node's attributes. Name and Fingerprint are the ones this library uses; every other attribute a MEGA app wrote is kept as it came, so that writing the attributes back (rename, modification time) loses none.
 type FileAttr struct {
-	Name string `json:"n"`
+	// Name is the attribute "n".
+	Name string
+	// Fingerprint is the attribute "c" of a file: the CRCs of its content and its modification time, see package fingerprint. Empty when the file has none.
+	Fingerprint string
+	other       map[string]json.RawMessage
+}
+
+// UnmarshalJSON reads the attributes, keeping the ones FileAttr doesn't name.
+func (a *FileAttr) UnmarshalJSON(data []byte) error {
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	*a = FileAttr{}
+	for key, field := range map[string]*string{"n": &a.Name, "c": &a.Fingerprint} {
+		if raw, ok := all[key]; ok {
+			if err := json.Unmarshal(raw, field); err != nil {
+				return fmt.Errorf("attribute %q: %w", key, err)
+			}
+			delete(all, key)
+		}
+	}
+	if len(all) > 0 {
+		a.other = all
+	}
+	return nil
+}
+
+// MarshalJSON writes the attributes, including the kept ones.
+func (a FileAttr) MarshalJSON() ([]byte, error) {
+	all := make(map[string]any, len(a.other)+2)
+	for key, raw := range a.other {
+		all[key] = raw
+	}
+	all["n"] = a.Name
+	if a.Fingerprint != "" {
+		all["c"] = a.Fingerprint
+	}
+	return json.Marshal(all)
 }
 
 type GetLinkMsg struct {
@@ -145,6 +187,8 @@ type UploadCompleteMsg struct {
 		T int    `json:"t"`
 		A string `json:"a"`
 		K string `json:"k"`
+		// OV is the handle of the file the new one replaces as its new version.
+		OV string `json:"ov,omitempty"`
 	} `json:"n"`
 	I string `json:"i,omitempty"`
 }

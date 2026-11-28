@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/t3rm1n4l/go-mega/fingerprint"
 	"golang.org/x/crypto/pbkdf2"
 )
 
@@ -154,6 +155,7 @@ type Node struct {
 	size     int64
 	ts       time.Time
 	meta     NodeMeta
+	attr     FileAttr // all its attributes, written back whole on a change
 }
 
 func (n *Node) removeChild(c *Node) bool {
@@ -200,6 +202,26 @@ func (n *Node) GetTimeStamp() time.Time {
 	n.fs.mutex.Lock()
 	defer n.fs.mutex.Unlock()
 	return n.ts
+}
+
+// GetFingerprint returns the CRCs of a file's content and its modification time in seconds, from the attribute "c" MEGA's apps and Upload write; false when the file has none or it can't be read.
+func (n *Node) GetFingerprint() (crc fingerprint.CRC, mtime int64, ok bool) {
+	n.fs.mutex.Lock()
+	defer n.fs.mutex.Unlock()
+	if n.attr.Fingerprint == "" {
+		return crc, 0, false
+	}
+	crc, mtime, err := fingerprint.Decode(n.attr.Fingerprint)
+	return crc, mtime, err == nil
+}
+
+// GetModTime returns a file's modification time from its fingerprint; false when it has none, where GetTimeStamp, the upload's time, is all there is.
+func (n *Node) GetModTime() (time.Time, bool) {
+	_, mtime, ok := n.GetFingerprint()
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.Unix(mtime, 0), true
 }
 
 func (n *Node) GetName() string {
@@ -997,6 +1019,7 @@ func (m *Mega) addFSNode(itm FSNode) (*Node, error) {
 	}
 
 	node.name = attr.Name
+	node.attr = attr
 	node.hash = itm.Hash
 	node.parent = parent
 	node.ntype = itm.T
@@ -1385,6 +1408,9 @@ type Upload struct {
 	chunks            []chunkSize
 	chunk_macs        [][]byte
 	completion_handle []byte
+	sampler           *fingerprint.Sampler // the content's CRCs, from the chunks as they pass
+	mtime             time.Time            // the modification time to store; the time of Finish when zero
+	replaces          *Node                // the file this upload becomes a new version of
 }
 
 // Create a new Upload of name into parent of fileSize
@@ -1473,8 +1499,23 @@ func (m *Mega) NewUpload(parent *Node, name string, fileSize int64) (*Upload, er
 		chunks:            chunks,
 		chunk_macs:        make([][]byte, len(chunks)),
 		completion_handle: []byte{},
+		sampler:           fingerprint.NewSampler(fileSize),
 	}
 	return u, nil
+}
+
+// SetModTime sets the modification time stored in the new file's fingerprint; without it the file gets the time of Finish, as MEGA's apps store a time on every file. Call it before Finish.
+func (u *Upload) SetModTime(t time.Time) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	u.mtime = t
+}
+
+// SetReplaces makes the upload a new version of file old in the same folder: MEGA keeps old as a version of the new file, or deletes it where the account keeps no versions. Call it before Finish.
+func (u *Upload) SetReplaces(old *Node) {
+	u.mutex.Lock()
+	defer u.mutex.Unlock()
+	u.replaces = old
 }
 
 // Chunks returns The number of chunks in the upload.
@@ -1499,6 +1540,10 @@ func (u *Upload) UploadChunk(id int, chunk []byte) (err error) {
 	if len(chunk) != chk_size {
 		return errors.New("upload chunk is wrong size")
 	}
+	// Before the chunk is encrypted, possibly in place.
+	u.mutex.Lock()
+	u.sampler.Add(chk_start, chunk)
+	u.mutex.Unlock()
 	ctr_iv, err := bytes_to_a32(u.kiv)
 	if err != nil {
 		return err
@@ -1592,7 +1637,17 @@ func (u *Upload) Finish() (node *Node, err error) {
 	}
 	meta_mac := []uint32{t[0] ^ t[1], t[2] ^ t[3]}
 
-	attr := FileAttr{u.name}
+	u.mutex.Lock()
+	crc, complete := u.sampler.Sum()
+	mtime, replaces := u.mtime, u.replaces
+	u.mutex.Unlock()
+	if !complete {
+		return nil, errors.New("upload finished before every chunk was uploaded")
+	}
+	if mtime.IsZero() {
+		mtime = time.Now()
+	}
+	attr := FileAttr{Name: u.name, Fingerprint: fingerprint.Encode(crc, mtime.Unix())}
 
 	attr_data, err := encryptAttr(u.kbytes, attr)
 	if err != nil {
@@ -1625,6 +1680,9 @@ func (u *Upload) Finish() (node *Node, err error) {
 	cmsg[0].N[0].T = FILE
 	cmsg[0].N[0].A = attr_data
 	cmsg[0].N[0].K = base64urlencode(buf)
+	if replaces != nil {
+		cmsg[0].N[0].OV = replaces.GetHash()
+	}
 
 	request, err := json.Marshal(cmsg)
 	if err != nil {
@@ -1642,7 +1700,17 @@ func (u *Upload) Finish() (node *Node, err error) {
 
 	u.m.FS.mutex.Lock()
 	defer u.m.FS.mutex.Unlock()
-	return u.m.addFSNode(cres[0].F[0])
+	node, err = u.m.addFSNode(cres[0].F[0])
+	if err != nil || node == nil {
+		return node, err
+	}
+	// The replaced file leaves the folder: MEGA keeps it under the new file as a version, which the event stream confirms, or deletes it.
+	if replaces != nil && replaces.parent != nil && replaces.parent != node {
+		replaces.parent.removeChild(replaces)
+		replaces.parent = node
+		node.addChild(replaces)
+	}
+	return node, nil
 }
 
 // Upload a file to the filesystem
@@ -1679,6 +1747,9 @@ func (m *Mega) UploadFile(srcpath string, parent *Node, name string, progress *c
 	u, err := m.NewUpload(parent, name, fileSize)
 	if err != nil {
 		return nil, err
+	}
+	if info != nil {
+		u.SetModTime(info.ModTime())
 	}
 
 	workch := make(chan int)
@@ -1781,7 +1852,7 @@ func (m *Mega) Move(src *Node, parent *Node) error {
 	return nil
 }
 
-// Rename a file or folder
+// Rename a file or folder, keeping its other attributes
 func (m *Mega) Rename(src *Node, name string) error {
 	m.FS.mutex.Lock()
 	defer m.FS.mutex.Unlock()
@@ -1789,13 +1860,36 @@ func (m *Mega) Rename(src *Node, name string) error {
 	if src == nil {
 		return EARGS
 	}
+	attr := src.attr
+	attr.Name = name
+	return m.setAttr(src, attr)
+}
+
+// SetModTime sets a file's modification time, kept in its fingerprint with the CRCs of its content. It fails with EARGS for a file without a fingerprint, whose CRCs only its content can give.
+func (m *Mega) SetModTime(src *Node, t time.Time) error {
+	m.FS.mutex.Lock()
+	defer m.FS.mutex.Unlock()
+
+	if src == nil || src.ntype != FILE {
+		return EARGS
+	}
+	crc, _, err := fingerprint.Decode(src.attr.Fingerprint)
+	if err != nil {
+		return EARGS
+	}
+	attr := src.attr
+	attr.Fingerprint = fingerprint.Encode(crc, t.Unix())
+	return m.setAttr(src, attr)
+}
+
+// setAttr replaces the attributes of src with attr. The caller holds m.FS.mutex.
+func (m *Mega) setAttr(src *Node, attr FileAttr) error {
 	var msg [1]FileAttrMsg
 
 	master_aes, err := aes.NewCipher(m.k)
 	if err != nil {
 		return err
 	}
-	attr := FileAttr{name}
 	attr_data, err := encryptAttr(src.meta.key, attr)
 	if err != nil {
 		return err
@@ -1824,7 +1918,8 @@ func (m *Mega) Rename(src *Node, name string) error {
 		return err
 	}
 
-	src.name = name
+	src.name = attr.Name
+	src.attr = attr
 
 	return nil
 }
@@ -1849,7 +1944,7 @@ func (m *Mega) CreateDir(name string, parent *Node) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	attr := FileAttr{name}
+	attr := FileAttr{Name: name}
 	ukey, err := a32_to_bytes(compkey[:4])
 	if err != nil {
 		return nil, err
@@ -1969,8 +2064,10 @@ func (m *Mega) processUpdateNode(evRaw []byte) error {
 	attr, err := decryptAttr(node.meta.key, ev.Attr)
 	if err == nil {
 		node.name = attr.Name
+		node.attr = attr
 	} else {
 		node.name = "BAD ATTRIBUTE"
+		node.attr = FileAttr{Name: node.name}
 	}
 
 	node.ts = time.Unix(ev.Ts, 0)
