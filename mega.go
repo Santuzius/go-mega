@@ -133,6 +133,8 @@ type Mega struct {
 	waitEventsMu sync.Mutex
 	// Outstanding channels to close to indicate events all received
 	waitEvents []chan struct{}
+	// Which nodes the event stream changed, see changelog.go
+	changes changeLog
 }
 
 // Filesystem node types
@@ -281,6 +283,31 @@ func (fs *MegaFS) HashLookup(h string) *Node {
 	defer fs.mutex.Unlock()
 
 	return fs.hashLookup(h)
+}
+
+// Parents returns the nodes above n, nearest first, up to the top of its tree (the root, the rubbish bin, the inbox or a shared folder), and whether n still hangs in that tree: false for a node deleted or moved away, or one below such a node, whose stale parent links would otherwise lead on.
+func (fs *MegaFS) Parents(n *Node) (parents []*Node, attached bool) {
+	fs.mutex.Lock()
+	defer fs.mutex.Unlock()
+	for cur := n; ; cur = cur.parent {
+		if cur == nil || fs.lookup[cur.hash] != cur {
+			return parents, false
+		}
+		if cur.parent == nil {
+			return parents, true
+		}
+		found := false
+		for _, c := range cur.parent.children {
+			if c == cur {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return parents, false
+		}
+		parents = append(parents, cur.parent)
+	}
 }
 
 func (fs *MegaFS) hashLookup(h string) *Node {
@@ -1065,6 +1092,7 @@ func (m *Mega) getFileSystem() error {
 	}
 
 	m.ssn = res[0].Sn
+	m.changes.reset(res[0].Sn)
 
 	go m.pollEvents()
 
@@ -2172,6 +2200,7 @@ func (m *Mega) pollEvents() {
 			continue
 		}
 		m.ssn = events.Sn
+		var changed []NodeChange
 
 		// For each event in the array, parse it
 		for _, evRaw := range events.E {
@@ -2226,12 +2255,15 @@ func (m *Mega) pollEvents() {
 
 			// process the event if we can
 			if process != nil {
+				changed = append(changed, m.nodeChanges(gev.Cmd, evRaw)...)
 				err := process(evRaw)
 				if err != nil {
 					m.logf("pollEvents: Error processing event %q '%s': %v", gev.Cmd, evRaw, err)
 				}
 			}
 		}
+		// Only now does the tree reflect the batch.
+		m.changes.add(events.Sn, changed)
 	}
 }
 
